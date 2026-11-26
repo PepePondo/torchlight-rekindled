@@ -1,0 +1,141 @@
+# PortHub build of Torchlight Rekindled.
+# - Every Monday (or when run by hand) merges the original project's changes into the porthub branch.
+#   If the PortHub patch no longer merges cleanly, it opens an issue instead.
+# - Builds a signed APK (the project's own Windows build scripts) and publishes it as the latest
+#   release, which PortHub installs.
+name: PortHub
+
+on:
+  push:
+    branches:
+      - porthub
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: porthub
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UPSTREAM: https://github.com/GreenSwampDweller/torchlight-rekindled.git
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    name: Merge upstream
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+    steps:
+      - name: Clone
+        uses: actions/checkout@v4
+        with:
+          ref: porthub
+          fetch-depth: 0
+
+      - name: Merge
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch "$UPSTREAM" "$UPSTREAM_BRANCH"
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "Already up to date with upstream."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git merge --no-edit -m "Merge upstream changes" FETCH_HEAD
+          git push origin HEAD:porthub
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Report a failed merge
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create -R "$GITHUB_REPOSITORY" \
+            --title "Upstream changes no longer merge with the PortHub patch" \
+            --body "The weekly merge from $UPSTREAM ($UPSTREAM_BRANCH) failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. The last release keeps working; merge by hand to resume updates."
+
+  build:
+    name: Build and release
+    needs: sync
+    if: >-
+      always() && (github.event_name == 'push' ||
+      (needs.sync.result == 'success' &&
+      (needs.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch')))
+    runs-on: windows-latest
+    steps:
+      - name: Clone
+        uses: actions/checkout@v4
+        with:
+          ref: porthub
+          submodules: recursive
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android SDK packages
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" --install \
+            "platforms;android-36" "build-tools;36.0.0" "cmake;3.31.6" > /dev/null
+          echo "NDK: ${ANDROID_NDK_HOME:-newest under $ANDROID_HOME/ndk}"
+
+      - name: Prepare sources
+        run: |
+          pip install pillow
+          python scripts/fetch_stb.py
+          python scripts/apply_patches.py
+
+      - name: Cache OGRE
+        id: ogre
+        uses: actions/cache@v4
+        with:
+          path: build-ogre-android
+          key: ogre-android-${{ hashFiles('.gitmodules', 'patches/ogre/**', 'scripts/build_ogre.py', 'scripts/android_sdk.py') }}-${{ github.sha }}
+          restore-keys: |
+            ogre-android-${{ hashFiles('.gitmodules', 'patches/ogre/**', 'scripts/build_ogre.py', 'scripts/android_sdk.py') }}-
+
+      - name: Build OGRE
+        run: python scripts/build_ogre.py --platform android
+
+      - name: Build APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.PORTHUB_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.PORTHUB_KEYSTORE_PASSWORD }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/porthub.jks"
+          export PORTHUB_KEYSTORE="$(cygpath -w "$RUNNER_TEMP/porthub.jks")"
+          export PORTHUB_KEYSTORE_PASSWORD="$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '\r\n')"
+          export PORTHUB_VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
+          python scripts/porthub_build.py
+          rm -f "$RUNNER_TEMP/porthub.jks"
+          cp build-android/torchlight-porthub.apk torchlight-porthub.apk
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="porthub-$GITHUB_RUN_NUMBER"
+          gh release create "$tag" torchlight-porthub.apk -R "$GITHUB_REPOSITORY" \
+            --target "$(git rev-parse HEAD)" --latest \
+            --title "Torchlight Rekindled for PortHub (build $GITHUB_RUN_NUMBER)" \
+            --notes "Torchlight Rekindled with PortHub's patch: uses the game in Internal storage/PortHub/Torchlight, where PortHub copies it, instead of asking for a folder. Installs next to the original app as io.github.greenswampdweller.rekindled.porthub. Android 12+, arm64. Built from $(git rev-parse --short HEAD)."

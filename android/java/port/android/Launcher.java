@@ -104,6 +104,14 @@ public final class Launcher extends Activity {
         }
         String folder = prefs().getString(KEY_FOLDER, null);
         if (folder == null) {
+            // PortHub: the game copied to Internal storage/PortHub/Torchlight is used without asking.
+            File portHub = new File(Environment.getExternalStorageDirectory(), "PortHub/Torchlight");
+            if (new File(portHub, "pak.zip").isFile() || new File(portHub, "Pak.zip").isFile()) {
+                folder = portHub.getPath();
+                prefs().edit().putString(KEY_FOLDER, folder).apply();
+            }
+        }
+        if (folder == null) {
             askForFolder("Choose the folder with your game files",
                     "This program does not include the game. Choose the folder that holds your "
                             + "own copy of it:\n\n  pak.zip   (the Xbox 360 release's)\n  music/\n\n"
